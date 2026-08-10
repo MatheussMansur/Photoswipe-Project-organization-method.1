@@ -1,6 +1,7 @@
-import React, { useState, useEffect, useRef } from 'react';
-import { Image as ImageIcon, History, X, Heart, FolderOpen, ChevronRight, ChevronLeft, AlertCircle, Settings as SettingsIcon, MapPin, SkipForward, SkipBack } from 'lucide-react';
+import { useState, useEffect, useRef } from 'react';
+import { Image as ImageIcon, History, X, Heart, FolderOpen, ChevronRight, AlertCircle, Settings as SettingsIcon, MapPin, SkipForward, SkipBack, Copy, Archive } from 'lucide-react';
 import PhotoCard from './components/PhotoCard';
+import DuplicatesView from './components/DuplicatesView';
 import { AnimatePresence } from 'framer-motion';
 
 interface Photo {
@@ -18,7 +19,7 @@ interface ActionState {
 export default function App() {
   const [photos, setPhotos] = useState<Photo[]>([]);
   const [currentIndex, setCurrentIndex] = useState(0);
-  const [currentView, setCurrentView] = useState<'home' | 'history' | 'settings'>('home');
+  const [currentView, setCurrentView] = useState<'home' | 'history' | 'duplicates' | 'settings'>('home');
   const [historyItems, setHistoryItems] = useState<any[]>([]);
   const [currentFolder, setCurrentFolder] = useState<string>(() => localStorage.getItem('lastFolder') || '');
   
@@ -32,7 +33,6 @@ export default function App() {
   const [errorMsg, setErrorMsg] = useState<string>('');
   const [successMsg, setSuccessMsg] = useState<string>('');
   const [lastAction, setLastAction] = useState<ActionState | null>(null);
-  const [isResuming, setIsResuming] = useState(false);
 
   // Keep ref in sync with state
   useEffect(() => {
@@ -42,35 +42,39 @@ export default function App() {
 
   // Auto-resume last session on startup
   useEffect(() => {
-    const lastFolder = localStorage.getItem('lastFolder');
+    const lastFolderRaw = localStorage.getItem('lastFolder');
     // @ts-ignore
-    if (lastFolder && window.electronAPI) {
-      setIsResuming(true);
-      // @ts-ignore
-      window.electronAPI.getPhotos(lastFolder).then((files: Photo[]) => {
-        setPhotos(files);
-        setCurrentIndex(0);
-        setCurrentFolder(lastFolder);
-        setIsResuming(false);
-        if (files.length > 0) {
-          setSuccessMsg(`Resumed! ${files.length} photos remaining in last folder.`);
-          setTimeout(() => setSuccessMsg(''), 4000);
-        }
-      }).catch(() => setIsResuming(false));
+    if (lastFolderRaw && window.electronAPI) {
+      let lastFolders: string | string[] = lastFolderRaw;
+      try {
+        lastFolders = JSON.parse(lastFolderRaw);
+      } catch (e) {}
+      loadFolder(lastFolders);
     }
   }, []);
 
-  const loadFolder = async (dirPath: string) => {
+  const loadFolder = async (dirPaths: string | string[]) => {
+    const inputPaths = Array.isArray(dirPaths) ? dirPaths : [dirPaths];
     // @ts-ignore
-    const files: Photo[] = await window.electronAPI.getPhotos(dirPath);
+    const files: Photo[] = await window.electronAPI.getPhotos(inputPaths);
     setPhotos(files);
     setCurrentIndex(0);
-    setCurrentFolder(dirPath);
-    currentFolderRef.current = dirPath;
+
+    const folderDisplay = inputPaths.length === 1 
+      ? inputPaths[0] 
+      : `${inputPaths.length} Locations Loaded (${inputPaths.map(p => p.split(/[/\\]/).pop() || p).join(', ')})`;
+
+    setCurrentFolder(folderDisplay);
+    currentFolderRef.current = inputPaths[0] || '';
+    localStorage.setItem('lastFolder', JSON.stringify(inputPaths));
+
     setCurrentView('home');
     setPendingSwipe(null);
     setErrorMsg('');
-    setSuccessMsg('');
+    if (files.length > 0) {
+      setSuccessMsg(`Loaded ${files.length} photos from ${inputPaths.length} location(s).`);
+      setTimeout(() => setSuccessMsg(''), 4000);
+    }
     setLastAction(null);
   };
 
@@ -78,8 +82,22 @@ export default function App() {
     // @ts-ignore
     if (!window.electronAPI) return;
     // @ts-ignore
-    const dirPath = await window.electronAPI.selectDirectory();
-    if (dirPath) await loadFolder(dirPath);
+    const res = await window.electronAPI.selectDirectory();
+    if (res) {
+      const selected = Array.isArray(res) ? res : [res];
+      await loadFolder(selected);
+    }
+  };
+
+  const selectArchive = async () => {
+    // @ts-ignore
+    if (!window.electronAPI) return;
+    // @ts-ignore
+    const res = await window.electronAPI.selectArchive();
+    if (res) {
+      const selected = Array.isArray(res) ? res : [res];
+      await loadFolder(selected);
+    }
   };
 
   const selectKeepFolder = async () => {
@@ -146,6 +164,23 @@ export default function App() {
     }
     setPendingSwipe(null);
     setCurrentIndex((prev) => prev + 1);
+  };
+
+  const handleTrashPhotoDirectly = async (filePath: string) => {
+    // @ts-ignore
+    const result = await window.electronAPI.trashPhoto(filePath);
+    if (!result.success) {
+      setErrorMsg(`Failed to trash: ${result.error}`);
+      return { success: false, error: result.error };
+    } else {
+      const photo = photos.find(p => p.filePath === filePath) || { filePath, fileUrl: 'file:///' + filePath.replace(/\\/g, '/') };
+      const actionState: ActionState = { photo, direction: 'left', historyId: result.id, destPath: result.stagedPath };
+      // @ts-ignore
+      await window.electronAPI.markProcessed(currentFolderRef.current, filePath);
+      setLastAction(actionState);
+      setPhotos(prev => prev.filter(p => p.filePath !== filePath));
+      return { success: true };
+    }
   };
 
   const triggerKeep = async () => {
@@ -264,8 +299,6 @@ export default function App() {
     if (window.electronAPI) window.electronAPI.showItemInFolder(path);
   };
 
-  const remaining = photos.length - currentIndex;
-
   return (
     <div className="app-container">
       <nav className="navbar">
@@ -276,6 +309,9 @@ export default function App() {
           <button className={currentView === 'home' ? 'active' : ''} onClick={() => setCurrentView('home')}>
             Home
           </button>
+          <button className={currentView === 'duplicates' ? 'active' : ''} onClick={() => setCurrentView('duplicates')}>
+            <Copy className="icon-sm" /> Duplicates
+          </button>
           <button className={currentView === 'history' ? 'active' : ''} onClick={() => setCurrentView('history')}>
             <History className="icon-sm" /> History
           </button>
@@ -284,6 +320,9 @@ export default function App() {
           </button>
           <button className="change-folder-btn" onClick={selectDirectory}>
             <FolderOpen className="icon-sm" /> Load Folder
+          </button>
+          <button className="change-folder-btn" onClick={selectArchive} title="Select .zip or .cbz archives directly">
+            <Archive className="icon-sm" /> Load Zip / Archive
           </button>
         </div>
       </nav>
@@ -453,6 +492,15 @@ export default function App() {
           </div>
         )}
         
+        {currentView === 'duplicates' && (
+          <DuplicatesView
+            photos={photos}
+            currentFolder={currentFolder}
+            onTrashPhoto={handleTrashPhotoDirectly}
+            onShowInFolder={handleShowInFolder}
+          />
+        )}
+
         {currentView === 'settings' && (
           <div className="history-view">
             <h2>Settings</h2>

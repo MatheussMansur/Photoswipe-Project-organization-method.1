@@ -1,6 +1,8 @@
 const { app, BrowserWindow, ipcMain, dialog, shell } = require('electron');
 const path = require('path');
 const fs = require('fs');
+const crypto = require('crypto');
+const AdmZip = require('adm-zip');
 
 let mainWindow;
 
@@ -65,6 +67,8 @@ function emptyStagingTrash() {
   }
 }
 
+app.commandLine.appendSwitch('disable-gpu-shader-disk-cache');
+
 app.whenReady().then(() => {
   getStagingDir(); // Ensure staging dir exists
   createWindow();
@@ -81,19 +85,30 @@ app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit();
 });
 
-// IPC: Select Directory
+// IPC: Select Directories (multi-selection supported)
 ipcMain.handle('dialog:selectDirectory', async () => {
   const result = await dialog.showOpenDialog(mainWindow, {
-    properties: ['openDirectory']
+    properties: ['openDirectory', 'multiSelections'],
   });
-  return result.canceled ? null : result.filePaths[0];
+  if (result.canceled || !result.filePaths || result.filePaths.length === 0) return null;
+  return result.filePaths;
 });
 
-// IPC: Get Photos — returns objects with { filePath, fileUrl }
-// filePath = raw OS path for trashing (e.g. C:\Users\...\photo.jpg)
-// fileUrl  = file:// URL for <img> display
-ipcMain.handle('fs:getPhotos', async (event, rawDirPath) => {
-  const dirPath = path.normalize(rawDirPath); // normalize to prevent key mismatches
+// IPC: Select Zip Archives & Files (multi-selection supported)
+ipcMain.handle('dialog:selectArchive', async () => {
+  const result = await dialog.showOpenDialog(mainWindow, {
+    properties: ['openFile', 'multiSelections'],
+    filters: [
+      { name: 'Zip Archives & Media Files', extensions: ['zip', 'cbz', 'jpg', 'jpeg', 'png', 'webp', 'bmp', 'heic', 'gif', 'mp4', 'mov', 'avi', 'mkv'] }
+    ]
+  });
+  if (result.canceled || !result.filePaths || result.filePaths.length === 0) return null;
+  return result.filePaths;
+});
+
+// IPC: Get Photos — returns objects with { filePath, fileUrl } across single or multiple directories
+ipcMain.handle('fs:getPhotos', async (event, rawDirPaths) => {
+  const inputPaths = Array.isArray(rawDirPaths) ? rawDirPaths : [rawDirPaths];
   const photos = [];
   const allowedExts = [
     // Images
@@ -101,43 +116,155 @@ ipcMain.handle('fs:getPhotos', async (event, rawDirPath) => {
     // Videos
     '.mp4', '.mov', '.avi', '.mkv', '.webm', '.m4v', '.wmv', '.3gp',
   ];
+  const archiveExts = ['.zip', '.cbz'];
 
-  // Read progress to filter out already processed files
-  const progressFile = getProgressFile();
-  const progressData = JSON.parse(fs.readFileSync(progressFile, 'utf8'));
-  // Build a Set of normalized processed paths for fast lookup
-  const processedSet = new Set((progressData[dirPath] || []).map(p => path.normalize(p)));
-  console.log(`[getPhotos] Folder: "${dirPath}", already processed: ${processedSet.size}`);
-
-  function readDirRecursively(currentPath) {
+  function extractArchive(archivePath) {
     try {
-      const files = fs.readdirSync(currentPath);
-      for (const file of files) {
-        const fullPath = path.join(currentPath, file);
-        try {
-          const stat = fs.statSync(fullPath);
-          if (stat.isDirectory()) {
-            readDirRecursively(fullPath);
-          } else if (stat.isFile()) {
-            const ext = path.extname(fullPath).toLowerCase();
-            if (allowedExts.includes(ext) && !processedSet.has(path.normalize(fullPath))) {
-              // Convert backslashes to forward slashes for the file URL
-              const fileUrl = 'file:///' + fullPath.replace(/\\/g, '/');
-              photos.push({ filePath: fullPath, fileUrl });
-            }
-          }
-        } catch (e) {
-          // skip unreadable files
-        }
+      const archiveHash = crypto.createHash('md5').update(archivePath).digest('hex').substring(0, 10);
+      const cacheDir = path.join(app.getPath('userData'), '.archive-cache', archiveHash);
+      if (!fs.existsSync(cacheDir)) {
+        fs.mkdirSync(cacheDir, { recursive: true });
+        const zip = new AdmZip(archivePath);
+        zip.extractAllTo(cacheDir, true);
+        console.log(`[extractArchive] Extracted archive: "${archivePath}" -> "${cacheDir}"`);
       }
+      return cacheDir;
     } catch (e) {
-      console.error('Error reading directory:', currentPath, e.message);
+      console.error('[extractArchive] Error extracting:', archivePath, e.message);
+      return null;
     }
   }
 
-  readDirRecursively(dirPath);
-  console.log(`[getPhotos] Found ${photos.length} remaining photos in "${dirPath}"`);
+  const progressFile = getProgressFile();
+  const progressData = JSON.parse(fs.readFileSync(progressFile, 'utf8'));
+
+  for (const rawPath of inputPaths) {
+    if (!rawPath) continue;
+    const dirPath = path.normalize(rawPath);
+    const processedSet = new Set((progressData[dirPath] || []).map(p => path.normalize(p)));
+
+    function readDirRecursively(currentPath) {
+      try {
+        const files = fs.readdirSync(currentPath);
+        for (const file of files) {
+          const fullPath = path.join(currentPath, file);
+          try {
+            const stat = fs.statSync(fullPath);
+            if (stat.isDirectory()) {
+              readDirRecursively(fullPath);
+            } else if (stat.isFile()) {
+              const ext = path.extname(fullPath).toLowerCase();
+              if (archiveExts.includes(ext)) {
+                const extractedDir = extractArchive(fullPath);
+                if (extractedDir) {
+                  readDirRecursively(extractedDir);
+                }
+              } else if (allowedExts.includes(ext) && !processedSet.has(path.normalize(fullPath))) {
+                const fileUrl = 'file:///' + fullPath.replace(/\\/g, '/');
+                photos.push({ filePath: fullPath, fileUrl });
+              }
+            }
+          } catch (e) {
+            // skip unreadable files
+          }
+        }
+      } catch (e) {
+        console.error('Error reading directory:', currentPath, e.message);
+      }
+    }
+
+    try {
+      const stat = fs.statSync(dirPath);
+      if (stat.isFile() && archiveExts.includes(path.extname(dirPath).toLowerCase())) {
+        const extractedDir = extractArchive(dirPath);
+        if (extractedDir) readDirRecursively(extractedDir);
+      } else if (stat.isDirectory()) {
+        readDirRecursively(dirPath);
+      }
+    } catch (e) {}
+  }
+
+  console.log(`[getPhotos] Found ${photos.length} total photos across ${inputPaths.length} path(s)`);
   return photos;
+});
+
+// Helper: Calculate MD5 hash for a file
+function getFileHash(filePath) {
+  return new Promise((resolve) => {
+    const hash = crypto.createHash('md5');
+    const stream = fs.createReadStream(filePath);
+    stream.on('data', data => hash.update(data));
+    stream.on('end', () => resolve(hash.digest('hex')));
+    stream.on('error', () => resolve(null));
+  });
+}
+
+// IPC: Find exact duplicates by file size and MD5 hash
+ipcMain.handle('fs:findExactDuplicates', async (event, photoList) => {
+  try {
+    // Phase 1: Group by file size
+    const sizeGroups = new Map();
+    for (const photo of photoList) {
+      try {
+        const stat = fs.statSync(photo.filePath);
+        const size = stat.size;
+        if (!sizeGroups.has(size)) sizeGroups.set(size, []);
+        sizeGroups.get(size).push({
+          filePath: photo.filePath,
+          fileUrl: photo.fileUrl,
+          size,
+          mtime: stat.mtimeMs,
+        });
+      } catch (e) {
+        // file unreadable or removed
+      }
+    }
+
+    // Filter out sizes with only 1 file
+    const candidateFiles = [];
+    for (const [size, files] of sizeGroups.entries()) {
+      if (files.length > 1) {
+        candidateFiles.push(...files);
+      }
+    }
+
+    // Phase 2: Compute hash for candidate files
+    const hashGroups = new Map();
+    for (const file of candidateFiles) {
+      const hash = await getFileHash(file.filePath);
+      if (hash) {
+        if (!hashGroups.has(hash)) hashGroups.set(hash, []);
+        hashGroups.get(hash).push({ ...file, hash });
+      }
+    }
+
+    // Filter to only groups with 2 or more files (exact duplicates)
+    const duplicateGroups = [];
+    for (const [hash, files] of hashGroups.entries()) {
+      if (files.length > 1) {
+        duplicateGroups.push(files);
+      }
+    }
+
+    return duplicateGroups;
+  } catch (err) {
+    console.error('Error finding exact duplicates:', err);
+    return [];
+  }
+});
+
+// IPC: Get Stats (size, mtime) for a list of photos
+ipcMain.handle('fs:getFileStats', async (event, filePaths) => {
+  const result = {};
+  for (const fp of filePaths) {
+    try {
+      const stat = fs.statSync(fp);
+      result[fp] = { size: stat.size, mtime: stat.mtimeMs };
+    } catch (e) {
+      result[fp] = { size: 0, mtime: 0 };
+    }
+  }
+  return result;
 });
 
 // IPC: Mark photo as processed (so it won't load again on restart)

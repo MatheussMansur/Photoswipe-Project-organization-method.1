@@ -10,5 +10,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   showItemInFolder: (path) => ipcRenderer.invoke('shell:showItemInFolder', path),
   undoAction: (destPath, originalPath, actionType, historyId) => ipcRenderer.invoke('fs:undoAction', destPath, originalPath, actionType, historyId),
   markProcessed: (dirPath, filePath) => ipcRenderer.invoke('db:markProcessed', dirPath, filePath),
-  unmarkProcessed: (dirPath, filePath) => ipcRenderer.invoke('db:unmarkProcessed', dirPath, filePath)
+  unmarkProcessed: (dirPath, filePath) => ipcRenderer.invoke('db:unmarkProcessed', dirPath, filePath),
+  findExactDuplicates: (photoList) => ipcRenderer.invoke('fs:findExactDuplicates', photoList),
+  getFileStats: (filePaths) => ipcRenderer.invoke('fs:getFileStats', filePaths),
+  selectArchive: () => ipcRenderer.invoke('dialog:selectArchive')
 });
